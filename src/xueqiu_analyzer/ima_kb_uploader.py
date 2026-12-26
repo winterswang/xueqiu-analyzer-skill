@@ -16,6 +16,7 @@ IMA API: https://ima.qq.com/openapi/wiki/v1/
 import json
 import logging
 import os
+import re
 import ssl
 import subprocess
 import time as _time
@@ -297,6 +298,417 @@ def upload_file(
         raise RuntimeError(f"add_knowledge 失败: {r}")
 
     logger.info(f"✅ IMA 入库完成: {file_name} media_id={media_id[:40]}...")
+    return media_id
+
+
+class StrictUploadError(RuntimeError):
+    """严格上传失败（fail-closed；写请求不自动重试）。"""
+
+    def __init__(
+        self,
+        reason: str,
+        detail: str = "",
+        *,
+        stage: str = "",
+        media_id: str = "",
+        ambiguous: bool = False,
+    ) -> None:
+        self.reason = reason
+        self.stage = stage
+        self.media_id = media_id
+        self.ambiguous = ambiguous
+        message = f"{reason}: {detail}" if detail else reason
+        super().__init__(message)
+
+
+def _api_once(path: str, body: dict, timeout: int = 30) -> dict:
+    """单次调用 IMA OpenAPI（不重试，严格上传入口专用）。
+
+    与 ``_api`` 使用相同的凭证与请求格式；任何网络/HTTP 异常立即抛出，
+    避免写请求在回执不明时被自动重发。
+    """
+    client_id, api_key = _get_ima_credentials()
+    if not client_id or not api_key:
+        raise RuntimeError("IMA 凭证未配置。请设置环境变量或 ~/.config/ima/")
+
+    url = f"https://ima.qq.com{path}"
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "ima-openapi-clientid": client_id,
+        "ima-openapi-apikey": api_key,
+        "Content-Type": "application/json; charset=utf-8",
+    }
+    req = urllib.request.Request(url, data=data, headers=headers)
+    try:
+        with urllib.request.urlopen(req, context=_CTX, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"IMA HTTP {e.code}: {e}") from e
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise RuntimeError(f"IMA API 调用失败: {e}") from e
+
+
+def _strict_api_call(api, path: str, body: dict, timeout: int) -> dict:
+    if api is None:
+        return _api_once(path, body, timeout=timeout)
+    return api(path, body, timeout=timeout)
+
+
+def _is_zero_int_code(code) -> bool:
+    """严格 code 判定：必须是真整型且等于 0（Python bool 不算整型）。"""
+    return isinstance(code, int) and not isinstance(code, bool) and code == 0
+
+
+def _cos_output_indicates_success(stdout_text: str) -> bool:
+    """按词边界判定 COS 成功输出，避免 'unsuccessful' 被 'successful' 子串误放行。"""
+    success_re = re.compile(r"(?<![A-Za-z0-9_])successful(?![A-Za-z0-9_])", re.IGNORECASE)
+    negative_re = re.compile(
+        r"(?<![A-Za-z0-9_])(unsuccessful|not\s+successful|failed|failure|error)"
+        r"(?![A-Za-z0-9_])",
+        re.IGNORECASE,
+    )
+    for line in stdout_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if success_re.search(stripped) and not negative_re.search(stripped):
+            return True
+    return False
+
+
+def _validate_strict_duplicate_check(res: dict, file_name: str) -> None:
+    """校验查重响应：必须显式成功且明确未重复，否则中止。"""
+    if not isinstance(res, dict):
+        raise StrictUploadError(
+            "duplicate_check_invalid", "响应不是 JSON 对象", stage="check"
+        )
+    code = res.get("code")
+    if not isinstance(code, int) or isinstance(code, bool):
+        raise StrictUploadError(
+            "duplicate_check_invalid",
+            f"响应缺少有效整数 code: {code!r}",
+            stage="check",
+        )
+    if code != 0:
+        msg = res.get("msg", res.get("message", ""))
+        raise StrictUploadError(
+            "duplicate_check_failed", f"code={code} msg={msg}", stage="check"
+        )
+    data = res.get("data")
+    if not isinstance(data, dict):
+        raise StrictUploadError("duplicate_check_invalid", "缺少 data", stage="check")
+    results = data.get("results")
+    if not isinstance(results, list) or len(results) != 1:
+        raise StrictUploadError(
+            "duplicate_check_incomplete", "results 缺失、为空或数量不符", stage="check"
+        )
+    entry = results[0]
+    if not isinstance(entry, dict):
+        raise StrictUploadError(
+            "duplicate_check_invalid", "results 条目格式异常", stage="check"
+        )
+    is_repeated = entry.get("is_repeated")
+    if not isinstance(is_repeated, bool):
+        raise StrictUploadError(
+            "duplicate_check_incomplete", "缺少显式 is_repeated 标记", stage="check"
+        )
+    if is_repeated:
+        raise StrictUploadError(
+            "duplicate_found", f"目标夹已存在同名: {file_name}", stage="check"
+        )
+
+
+def upload_file_strict(
+    file_path: str,
+    knowledge_base_id: str,
+    folder_id: Optional[str],
+    title: Optional[str] = None,
+    *,
+    api=None,
+    cos_upload_timeout: int = 120,
+) -> str:
+    """严格上传单个文件到指定 IMA 知识库文件夹（fail-closed）。
+
+    与 ``upload_file`` 的差异：
+    - 必须显式提供非空 ``knowledge_base_id`` 与 ``folder_id``（禁止回退根目录）
+    - 写请求与查重均只调用一次（不自动重试）
+    - 查重必须显式完整成功且未重复，才允许进入 create_media / COS / add_knowledge
+    - 任何阶段失败立即中止，不吞错；异常携带失败阶段与已生成 media_id（若有）
+
+    Returns:
+        media_id（仅当查重、创建、COS、add_knowledge 全部成功）
+
+    Raises:
+        StrictUploadError: 严格上传任一阶段失败
+        FileNotFoundError / ValueError: 本地文件校验失败
+    """
+    if not isinstance(knowledge_base_id, str) or not knowledge_base_id.strip():
+        raise StrictUploadError(
+            "invalid_argument", "knowledge_base_id 不能为空", stage="validate"
+        )
+    if not isinstance(folder_id, str) or not folder_id.strip():
+        raise StrictUploadError(
+            "invalid_argument",
+            "folder_id 不能为空（禁止回退根目录）",
+            stage="validate",
+        )
+    knowledge_base_id = knowledge_base_id.strip()
+    folder_id = folder_id.strip()
+
+    path = Path(file_path)
+    if not path.exists():
+        raise FileNotFoundError(f"文件不存在: {file_path}")
+
+    path_stat = path.stat()
+    file_size = path_stat.st_size
+    file_mtime = int(path_stat.st_mtime)
+    if file_size == 0:
+        raise ValueError(f"空文件: {file_path}")
+    if file_size > MAX_CSV_SIZE and path.suffix.lower() == ".csv":
+        raise ValueError(
+            f"CSV 文件过大: {file_size:,} bytes (限制 {MAX_CSV_SIZE:,} bytes)"
+        )
+
+    file_name = title or path.name
+    media_type, content_type = _detect_media_type(str(path))
+    file_ext = path.suffix.lower().lstrip(".")
+
+    # 预检 COS 脚本：缺失时在任何写请求之前失败，避免产生孤儿 media。
+    if not COS_UPLOAD_SCRIPT or not Path(COS_UPLOAD_SCRIPT).is_file():
+        raise StrictUploadError(
+            "cos_script_missing",
+            f"COS 上传脚本未找到: {COS_UPLOAD_SCRIPT or '(empty)'}",
+            stage="preflight",
+        )
+
+    logger.info(
+        f"严格上传 IMA: {path.name} ({file_size:,} bytes) → "
+        f"KB {knowledge_base_id} / folder {folder_id}"
+    )
+
+    # Step 1: 唯一权威查重（显式成功 + 明确未重复，失败即中止）
+    check_body = {
+        "params": [{"name": file_name, "media_type": media_type}],
+        "knowledge_base_id": knowledge_base_id,
+        "folder_id": folder_id,
+    }
+    try:
+        check_res = _strict_api_call(
+            api,
+            "/openapi/wiki/v1/check_repeated_names",
+            check_body,
+            timeout=10,
+        )
+    except StrictUploadError:
+        raise
+    except Exception as e:
+        raise StrictUploadError(
+            "duplicate_check_error", str(e), stage="check"
+        ) from e
+    _validate_strict_duplicate_check(check_res, file_name)
+
+    # Step 2: create_media（写请求不重试）
+    create_body = {
+        "file_name": file_name,
+        "file_size": file_size,
+        "content_type": content_type,
+        "file_ext": file_ext,
+        "knowledge_base_id": knowledge_base_id,
+    }
+    try:
+        create_res = _strict_api_call(
+            api, "/openapi/wiki/v1/create_media", create_body, timeout=30
+        )
+    except Exception as e:
+        raise StrictUploadError(
+            "create_media_error", str(e), stage="create", ambiguous=True
+        ) from e
+    if not isinstance(create_res, dict):
+        raise StrictUploadError(
+            "create_media_invalid", "响应不是 JSON 对象", stage="create", ambiguous=True
+        )
+    create_code = create_res.get("code")
+    if not isinstance(create_code, int) or isinstance(create_code, bool):
+        raise StrictUploadError(
+            "create_media_invalid",
+            f"响应缺少有效 code: {create_code!r}（create 已发出，回执不明）",
+            stage="create",
+            ambiguous=True,
+        )
+    if not _is_zero_int_code(create_code):
+        msg = create_res.get("msg", create_res.get("message", ""))
+        raise StrictUploadError(
+            "create_media_failed",
+            f"code={create_code} msg={msg}",
+            stage="create",
+            ambiguous=False,
+        )
+    data = create_res.get("data")
+    if not isinstance(data, dict):
+        raise StrictUploadError(
+            "create_media_incomplete", "缺少 data", stage="create", ambiguous=True
+        )
+    media_id_raw = data.get("media_id")
+    media_id = media_id_raw if isinstance(media_id_raw, str) else ""
+    cos = data.get("cos_credential")
+    required_cos_keys = (
+        "secret_id",
+        "secret_key",
+        "token",
+        "bucket_name",
+        "region",
+        "cos_key",
+    )
+    if (
+        not media_id
+        or not isinstance(cos, dict)
+        or any(not cos.get(k) for k in required_cos_keys)
+    ):
+        raise StrictUploadError(
+            "create_media_incomplete",
+            "缺少 media_id 或 cos_credential",
+            stage="create",
+            media_id=media_id,
+            ambiguous=True,
+        )
+
+    # Step 3: COS 上传（单次，不重试；失败/超时立即中止，不调 add_knowledge）
+    if not COS_UPLOAD_SCRIPT or not Path(COS_UPLOAD_SCRIPT).is_file():
+        raise StrictUploadError(
+            "cos_script_missing",
+            f"COS 上传脚本未找到: {COS_UPLOAD_SCRIPT or '(empty)'}",
+            stage="cos",
+            media_id=media_id,
+            ambiguous=True,
+        )
+    cos_cmd = [
+        "node",
+        str(COS_UPLOAD_SCRIPT),
+        "--file",
+        str(path),
+        "--secret-id",
+        str(cos["secret_id"]),
+        "--secret-key",
+        str(cos["secret_key"]),
+        "--token",
+        str(cos["token"]),
+        "--bucket",
+        str(cos["bucket_name"]),
+        "--region",
+        str(cos["region"]),
+        "--cos-key",
+        str(cos["cos_key"]),
+        "--content-type",
+        content_type,
+    ]
+    try:
+        proc = subprocess.run(
+            cos_cmd,
+            capture_output=True,
+            text=True,
+            timeout=cos_upload_timeout,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise StrictUploadError(
+            "cos_upload_timeout",
+            f"超时 {cos_upload_timeout}s",
+            stage="cos",
+            media_id=media_id,
+            ambiguous=True,
+        ) from e
+    except Exception as e:
+        raise StrictUploadError(
+            "cos_upload_error",
+            str(e),
+            stage="cos",
+            media_id=media_id,
+            ambiguous=True,
+        ) from e
+    stdout_text = proc.stdout or ""
+    if proc.returncode != 0 or not _cos_output_indicates_success(stdout_text):
+        err_text = (proc.stderr or stdout_text or "").strip()[:200]
+        raise StrictUploadError(
+            "cos_upload_failed",
+            f"exit={proc.returncode} {err_text}",
+            stage="cos",
+            media_id=media_id,
+            ambiguous=True,
+        )
+
+    # Step 4: add_knowledge（写请求不重试；显式传入同一非空 folder_id）
+    if not folder_id:
+        raise StrictUploadError(
+            "invalid_argument",
+            "folder_id 不能为空（禁止回退根目录）",
+            stage="add",
+            media_id=media_id,
+            ambiguous=True,
+        )
+    # COS 已完成，临时文件若已消失必须包装为带 media_id 的 ambiguous 错误，
+    # 绝不能让裸 FileNotFoundError 让上层按普通可重试失败重复 create/COS。
+    try:
+        path.stat()
+    except OSError as e:
+        raise StrictUploadError(
+            "add_prepare_error",
+            f"临时文件已不可访问（COS 已成功）: {e}",
+            stage="add",
+            media_id=media_id,
+            ambiguous=True,
+        ) from e
+    kb_body = {
+        "knowledge_base_id": knowledge_base_id,
+        "media_type": media_type,
+        "media_id": media_id,
+        "title": file_name,
+        "folder_id": folder_id,
+        "file_info": {
+            "cos_key": cos["cos_key"],
+            "file_name": file_name,
+            "file_size": file_size,
+            "last_modify_time": file_mtime,
+        },
+    }
+    try:
+        add_res = _strict_api_call(
+            api, "/openapi/wiki/v1/add_knowledge", kb_body, timeout=30
+        )
+    except Exception as e:
+        raise StrictUploadError(
+            "add_knowledge_error",
+            str(e),
+            stage="add",
+            media_id=media_id,
+            ambiguous=True,
+        ) from e
+    if not isinstance(add_res, dict):
+        raise StrictUploadError(
+            "add_knowledge_invalid",
+            "响应不是 JSON 对象",
+            stage="add",
+            media_id=media_id,
+            ambiguous=True,
+        )
+    add_code = add_res.get("code")
+    if not isinstance(add_code, int) or isinstance(add_code, bool):
+        raise StrictUploadError(
+            "add_knowledge_invalid",
+            f"响应缺少有效整数 code: {add_code!r}",
+            stage="add",
+            media_id=media_id,
+            ambiguous=True,
+        )
+    if not _is_zero_int_code(add_code):
+        msg = add_res.get("msg", add_res.get("message", ""))
+        raise StrictUploadError(
+            "add_knowledge_failed",
+            f"code={add_code} msg={msg}",
+            stage="add",
+            media_id=media_id,
+            ambiguous=True,
+        )
+
+    logger.info(f"✅ IMA 严格入库完成: {file_name} media_id={media_id[:40]}...")
     return media_id
 
 
